@@ -35,6 +35,8 @@ CFG = dict(
     max_drawdown_pct=env('MAX_DRAWDOWN_PCT', 30.0, float),       # просадка от пика -> полная остановка
     max_consecutive_losses=env('MAX_CONSEC_LOSSES', 8, int),
     max_trades_per_window=env('MAX_TRADES_PER_WINDOW', 2, int),  # монеты коррелируют
+    max_trades_per_day=env('MAX_TRADES_PER_DAY', 40, int),       # потолок числа ставок за сутки (UTC)
+    max_entry_delay_sec=env('MAX_ENTRY_DELAY_SEC', 60, int),     # не ставим, если окно уже идёт дольше (после рестарта)
     coins=[c.strip().upper() for c in env('COINS', 'SOL,ETH,XRP,BTC').split(',') if c.strip()],
     mode=env('MODE', 'contrarian'),                     # contrarian | trend
     k=env('K', 2.0, float),                             # фильтр |close-SMA|/ATR >= K
@@ -157,6 +159,7 @@ def get_book(token_id):
 
 
 def avg_buy_price(asks, shares, max_price):
+    """Возвращает (средняя цена, худшая цена уровня) для покупки `shares` акций, либо (None, None)."""
     need, cost = shares, 0.0
     for price, size in asks:
         if price > max_price:
@@ -164,8 +167,8 @@ def avg_buy_price(asks, shares, max_price):
         take = min(need, size)
         cost += take * price; need -= take
         if need <= 1e-9:
-            return cost / shares
-    return None
+            return cost / shares, price
+    return None, None
 
 
 def market_result(coin, window_start):
@@ -195,7 +198,8 @@ def candle_result(coin, window_start):
 def new_state():
     b = CFG['bankroll']
     return dict(bankroll=b, start_bankroll=b, peak=b, pending=[], day='', day_start=b, day_pnl=0.0,
-                consec_losses=0, halted='', total_pnl=0.0, wins=0, losses=0)
+                consec_losses=0, halted='', total_pnl=0.0, wins=0, losses=0,
+                placed=[], day_trades=0, last_window=0)
 
 
 def load_state():
@@ -231,11 +235,13 @@ def log_trade(row):
 def risk_ok(st):
     day = time.strftime('%Y-%m-%d', time.gmtime())
     if st['day'] != day:
-        st['day'] = day; st['day_pnl'] = 0.0; st['day_start'] = st['bankroll']
+        st['day'] = day; st['day_pnl'] = 0.0; st['day_start'] = st['bankroll']; st['day_trades'] = 0
         if st['halted'].startswith('daily'):
             st['halted'] = ''
     if CFG['pause']:
         return False, 'PAUSE=true'
+    if st.get('day_trades', 0) >= CFG['max_trades_per_day']:
+        return False, f"достигнут лимит {CFG['max_trades_per_day']} ставок за сутки"
     if st['halted'].startswith('drawdown') or st['halted'].startswith('losses'):
         return False, st['halted']
     daily_limit = st['day_start'] * CFG['max_daily_loss_pct'] / 100.0
@@ -274,6 +280,24 @@ class Live:
             options=PartialCreateOrderOptions(tick_size='0.01'), order_type=OrderType.FOK)
 
 
+def parse_fill(resp):
+    """(исполнен?, акций, потрачено $) по ответу биржи. Если деталей нет — (True/False, None, None)."""
+    if not isinstance(resp, dict):
+        return False, None, None
+    if resp.get('errorMsg') or resp.get('success') is False:
+        return False, None, None
+    status = str(resp.get('status', '')).lower()
+    if status and status != 'matched':
+        return False, None, None
+    try:
+        sh, usd = float(resp['takingAmount']), float(resp['makingAmount'])
+        if sh > 0 and usd > 0:
+            return True, sh, usd
+    except Exception:
+        pass
+    return bool(resp.get('success', status == 'matched')), None, None
+
+
 def settle_pending(st, now):
     keep = []
     for p in st['pending']:
@@ -283,7 +307,7 @@ def settle_pending(st, now):
         res = None
         try:
             res = market_result(p['coin'], p['start'])
-            if res is None and now > end + 20 * 60:
+            if res is None and now > end + (3 * 3600 if p['live'] else 20 * 60):
                 res = candle_result(p['coin'], p['start'])
         except Exception as e:
             log.warning('settle %s: %s', p['coin'], e)
@@ -318,10 +342,13 @@ def process_window(st, window_start, live):
         except Exception as e:
             log.warning('%s: ошибка данных: %s', coin, e)
     cands.sort(reverse=True)
-    placed = 0
+    placed = sum(1 for k in st['placed'] if k.endswith(f':{window_start}'))   # уже сделанные в этом окне (с учётом рестарта)
     for _, coin, side, dist in cands:
-        if placed >= CFG['max_trades_per_window']:
+        if placed >= CFG['max_trades_per_window'] or st['day_trades'] >= CFG['max_trades_per_day']:
             break
+        key = f'{coin}:{window_start}'
+        if key in st['placed']:
+            log.info('%s: ставка на это окно уже была — пропуск', coin); continue
         try:
             mk = get_market(coin, window_start)
             if not mk:
@@ -337,7 +364,7 @@ def process_window(st, window_start, live):
                 log.warning('%s: ставка %.2f$ (%.1f%% банка) меньше минимального ордера (%.0f акций ≈ %.2f$) — пропуск. '
                             'Увеличь STAKE_PCT или банк.', coin, target, CFG['stake_pct'], min_shares, min_shares * asks[0][0])
                 continue
-            price = avg_buy_price(asks, shares, CFG['max_entry_price'])
+            price, worst = avg_buy_price(asks, shares, CFG['max_entry_price'])
             if price is None:
                 log.info('%s %s: цена выше %.2f или нет глубины — пропуск', coin, side, CFG['max_entry_price']); continue
             stake = shares * price
@@ -346,13 +373,27 @@ def process_window(st, window_start, live):
             if stake + fee > st['bankroll'] - exposure:
                 log.warning('%s: не хватает свободного банка', coin); continue
             if live:
-                resp = live.buy(token, min(price + 0.01, CFG['max_entry_price']), shares)
-                log.info('LIVE ордер: %s', resp)
-                if not (isinstance(resp, dict) and resp.get('success', True) and not resp.get('errorMsg')):
+                st['placed'].append(key)            # фиксируем ДО отправки: после сбоя/рестарта дубль не уйдёт
+                save_state(st)
+                try:
+                    resp = live.buy(token, worst, shares)          # FOK по худшему нужному уровню стакана
+                except Exception as e:
+                    notify(f'⚠️ {coin} {side}: ошибка отправки ордера ({e}). Проверь позиции на сайте Polymarket!')
+                    continue
+                log.info('LIVE ответ: %s', resp)
+                filled, sh_real, usd_real = parse_fill(resp)
+                if not filled:
                     notify(f'⚠️ ордер {coin} {side} не исполнен: {resp}'); continue
+                if sh_real and usd_real:
+                    shares, stake = sh_real, usd_real
+                    price = stake / shares
+                    fee = taker_fee(shares, price, CFG['fee_rate'])
+            if key not in st['placed']:
+                st['placed'].append(key)
+            st['placed'] = st['placed'][-400:]
             st['pending'].append(dict(coin=coin, side=side, start=window_start, price=price, shares=shares,
                                       stake=stake, fee=fee, live=bool(live), dist=dist))
-            placed += 1
+            placed += 1; st['day_trades'] += 1
             notify(f"🎯 {coin} {side}: {shares} акций @ {price:.3f} (ставка {stake:.2f}$, {CFG['stake_pct']}% банка) "
                    f"{'LIVE' if live else 'paper'}")
         except Exception as e:
@@ -427,6 +468,8 @@ def main():
     if CFG['live']:
         if os.environ.get('CONFIRM_LIVE') != 'YES' or not os.environ.get('POLY_PRIVATE_KEY'):
             sys.exit('Для LIVE=true нужны POLY_PRIVATE_KEY и CONFIRM_LIVE=YES')
+        if not os.environ.get('BANKROLL'):
+            sys.exit('Для LIVE задай BANKROLL = реальная сумма на кошельке (в $)')
         live = Live()
         log.warning('БОЕВОЙ РЕЖИМ')
     else:
@@ -441,7 +484,14 @@ def main():
             T = int(now // CFG['window_sec'] * CFG['window_sec'])
             settle_pending(STATE, now)
             if last != T and now - T >= CFG['start_delay_sec']:
-                process_window(STATE, T, live)
+                if STATE.get('last_window') == T:
+                    log.info('Окно %d уже обработано до рестарта', T)
+                elif now - T > CFG['max_entry_delay_sec']:
+                    log.info('Окно %d идёт уже %d с — слишком поздно для входа, пропуск', T, now - T)
+                else:
+                    STATE['last_window'] = T
+                    save_state(STATE)
+                    process_window(STATE, T, live)
                 last = T
             save_state(STATE)
             time.sleep(2)

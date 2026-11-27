@@ -2,5 +2,4 @@ ccxt
 requests
 pandas
 numpy
-# для боевого режима раскомментируй:
-# py-clob-client-v2
+py-clob-client-v2
