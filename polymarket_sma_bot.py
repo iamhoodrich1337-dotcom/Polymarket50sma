@@ -41,7 +41,7 @@ CFG = dict(
     mode=env('MODE', 'contrarian'),                     # contrarian | trend
     k=env('K', 2.0, float),                             # фильтр |close-SMA|/ATR >= K
     max_entry_price=env('MAX_ENTRY_PRICE', 0.55, float),
-    fee_rate=env('FEE_RATE', 0.05, float),              # консервативно; fee = shares*rate*p*(1-p)
+    fee_rate=env('FEE_RATE', 0.07, float),              # ~3.5% при цене 0.50 (актуально для 15m крипторынков); fee = shares*rate*p*(1-p)
     min_shares=env('MIN_SHARES', 5.0, float),           # минимальный ордер в акциях (если рынок не сообщает свой)
     sma_period=50, atr_period=14, candle_tf='15m', window_sec=900,
     start_delay_sec=env('START_DELAY_SEC', 6, int),
@@ -417,6 +417,11 @@ def render(st, trades):
     rows = ''.join(
         f"<tr><td>{e(t['time'][5:16])}</td><td>{e(t['coin'])}</td><td>{e(t['side'])}</td><td>{e(t['price'])}</td>"
         f"<td>{e(t['stake'])}</td><td class='{'g' if float(t['pnl']) > 0 else 'r'}'>{e(t['pnl'])}</td></tr>" for t in trades)
+    try:
+        import mm_sim
+        mm_html = mm_sim.render_card() if mm_sim.CFG['enabled'] else ''
+    except Exception:
+        mm_html = ''
     pend = ''.join(f"<li>{e(p['coin'])} {e(p['side'])} {p['stake']:.2f}$</li>" for p in st['pending']) or '<li>нет</li>'
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <meta http-equiv=refresh content=30><title>Polymarket bot</title><style>
@@ -430,6 +435,7 @@ table{{width:100%;border-collapse:collapse}}td,th{{padding:4px;text-align:left;b
 монеты {e(','.join(CFG['coins']))} · лимит дня {CFG['max_daily_loss_pct']}% · просадка {CFG['max_drawdown_pct']}%</div>
 <div class=card>Открытые ставки:<ul>{pend}</ul></div>
 <div class=card><table><tr><th>UTC</th><th>монета</th><th>сторона</th><th>цена</th><th>$</th><th>pnl</th></tr>{rows}</table></div>
+{mm_html}
 <div class=card style="font-size:12px;color:#999">Аптайм {int(time.time() - START_TIME) // 60} мин · обновление каждые 30 с</div></body></html>"""
 
 
@@ -476,6 +482,11 @@ def main():
         log.info('Режим БУМАГИ (деньги не тратятся)')
     STATE = load_state()
     start_dashboard()
+    try:
+        import mm_sim
+        mm_sim.start(notify=notify, data_dir=CFG['data_dir'])     # симулятор маркет-мейкинга (бумага), MM_ENABLED=false отключает
+    except Exception as e:
+        log.warning('MM-симулятор не запущен: %s', e)
     notify(f"🚀 Бот запущен ({'LIVE' if live else 'paper'}). Банк {STATE['bankroll']:.2f}$, ставка {CFG['stake_pct']}%")
     last = None
     while True:
