@@ -34,6 +34,7 @@ CFG = dict(
     base_stake_usd=env('BASE_STAKE_USD', 2.5, float),   # начальная ставка в $ (по умолчанию 2.5$)
     martingale_mult=env('MARTINGALE_MULT', 2.0, float), # множитель ставки после проигрыша (x2)
     martingale_cover_losses=env('MARTINGALE_COVER_LOSSES', True, bool),  # учитывать накопленный убыток серии и кэфы (цену входа + комиссию)
+    martingale_on_max=env('MARTINGALE_ON_MAX', 'reset'),      # reset = фиксируем убыток серии и начинаем заново; halt = остановка до RESET_HALT
     martingale_max_steps=env('MARTINGALE_MAX_STEPS', 6, int),  # макс. шагов в серии (2.5 -> 5 -> 10 -> 20 -> 40 -> 80 = 157.5$ <= 160$)
     stake_pct=env('STAKE_PCT', 3.0, float),             # резервный % от банка (если MARTINGALE_ENABLED=false)
     max_stake_usd=env('MAX_STAKE_USD', 160.0, float),   # потолок ставки в $ (0 = без потолка)
@@ -288,7 +289,7 @@ def candle_result(coin, window_start):
 def new_state():
     b = CFG['bankroll']
     return dict(bankroll=b, start_bankroll=b, peak=b, pending=[], day='', day_start=b, day_pnl=0.0,
-                consec_losses=0, martingale_step=0, series_loss=0.0, max_series_reached=0,
+                consec_losses=0, martingale_step=0, series_loss=0.0, max_series_reached=0, series_busts=0, series_bust_loss=0.0, note='',
                 halted='', total_pnl=0.0, wins=0, losses=0,
                 placed=[], day_trades=0, last_window=0,
                 maker=new_maker(b), maker_open=[], maker_pending=[], maker_missed=[])
@@ -325,7 +326,24 @@ def save_state(st):
 
 
 TRADE_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'odds', 'shares', 'stake', 'fee', 'step', 'series_loss', 'result', 'pnl', 'live', 'dist']
+def ensure_csv_format(fname, fields):
+    """Если файл от старой версии с другим заголовком — переименовываем его, чтобы колонки не смешались."""
+    p = path(fname)
+    if not os.path.exists(p):
+        return
+    try:
+        with open(p, newline='') as f:
+            head = next(csv.reader(f), [])
+        if head != fields:
+            old = p + '.old_' + time.strftime('%Y%m%d_%H%M%S')
+            os.rename(p, old)
+            log.warning('Формат %s изменился — старый файл сохранён как %s', fname, os.path.basename(old))
+    except Exception as e:
+        log.warning('ensure_csv_format %s: %s', fname, e)
+
+
 def log_trade(row):
+    ensure_csv_format('bot_trades.csv', TRADE_FIELDS)
     new = not os.path.exists(path('bot_trades.csv'))
     with open(path('bot_trades.csv'), 'a', newline='') as f:
         w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
@@ -345,7 +363,7 @@ def risk_ok(st):
         return False, 'PAUSE=true'
     if st.get('day_trades', 0) >= CFG['max_trades_per_day']:
         return False, f"достигнут лимит {CFG['max_trades_per_day']} ставок за сутки"
-    if st['halted'].startswith('drawdown') or st['halted'].startswith('losses') or st['halted'].startswith('martingale'):
+    if st['halted'].startswith('drawdown') or st['halted'].startswith('losses') or st['halted'].startswith('martingale') or st['halted'].startswith('bank'):
         return False, st['halted']
     daily_limit = st['day_start'] * CFG['max_daily_loss_pct'] / 100.0
     if CFG['max_daily_loss_pct'] < 100.0 and st['day_pnl'] <= -daily_limit:
@@ -355,11 +373,25 @@ def risk_ok(st):
         st['halted'] = f'drawdown: просадка от пика {st["peak"]:.2f}$ больше {CFG["max_drawdown_pct"]}%'
         notify('⛔ ' + st['halted'])
         return False, st['halted']
-    if CFG['martingale_enabled'] and st.get('martingale_step', 0) >= CFG['martingale_max_steps']:
-        st['halted'] = f'martingale: достигнут лимит {CFG["martingale_max_steps"]} колен (убыток серии {st.get("series_loss", 0):.2f}$)'
+    if st['bankroll'] < 3.0:
+        st['halted'] = f"bank: банк исчерпан ({st['bankroll']:.2f}$). Измени BANKROLL, чтобы начать заново"
         notify('⛔ ' + st['halted'])
         return False, st['halted']
+    if CFG['martingale_enabled'] and st.get('martingale_step', 0) >= CFG['martingale_max_steps']:
+        if CFG['martingale_on_max'] == 'reset':
+            st['series_busts'] = st.get('series_busts', 0) + 1
+            st['series_bust_loss'] = st.get('series_bust_loss', 0.0) + st.get('series_loss', 0.0)
+            notify(f"⚠️ Серия из {CFG['martingale_max_steps']} проигрышей: убыток {st.get('series_loss', 0):.2f}$ зафиксирован. "
+                   f"Начинаем новую серию с {CFG['base_stake_usd']}$. Банк {st['bankroll']:.2f}$")
+            st['martingale_step'] = 0; st['series_loss'] = 0.0; st['consec_losses'] = 0
+        else:
+            st['halted'] = f'martingale: достигнут лимит {CFG["martingale_max_steps"]} колен (убыток серии {st.get("series_loss", 0):.2f}$)'
+            notify('⛔ ' + st['halted'])
+            return False, st['halted']
     if st['consec_losses'] >= CFG['max_consecutive_losses']:
+        if CFG['martingale_enabled'] and CFG['martingale_on_max'] == 'reset':
+            st['consec_losses'] = 0
+            return True, ''
         st['halted'] = f'losses: {st["consec_losses"]} проигрышей подряд'
         notify('⛔ ' + st['halted'])
         return False, st['halted']
@@ -456,11 +488,13 @@ def settle_pending(st, now):
 
 def process_window(st, window_start, live):
     ok, why = risk_ok(st)
+    st['note'] = '' if ok else why
     if not ok:
         log.warning('Новые ставки не открываем: %s', why); return
     # Если включён Мартингейл и уже есть нерассчитанная ставка в pending — ждём её исхода, чтобы знать размер следующей ставки
     if CFG['martingale_enabled'] and len(st.get('pending', [])) > 0:
         log.info('Мартингейл: ждём расчёта текущей открытой сделки перед следующим шагом')
+        st['note'] = 'ждём расчёта открытой ставки (мартингейл ставит по одной)'
         return
 
     cands = []
@@ -855,7 +889,9 @@ def render(st, trades):
     tot = st['wins'] + st['losses']
     wr = f"{st['wins'] / tot * 100:.1f}%" if tot else '—'
     roi = (st['bankroll'] / st['start_bankroll'] - 1) * 100 if st['start_bankroll'] else 0
-    status = f"⛔ ОСТАНОВЛЕН: {e(st['halted'])}" if st['halted'] else ('⏸ PAUSE' if CFG['pause'] else '🟢 работает')
+    status = (f"⛔ ОСТАНОВЛЕН: {e(st['halted'])}" if st['halted'] else ('⏸ PAUSE' if CFG['pause'] else '🟢 работает'))
+    if not st['halted'] and st.get('note'):
+        status += f" · {e(st['note'])}"
     next_est = calc_target_stake(st, est_price=0.50, fee_rate=CFG['fee_rate'])
     rows = ''.join(
         f"<tr><td>{e(t['time'][5:16])}</td><td>{e(t['coin'])}</td><td>{e(t['side'])}</td><td>{e(t['price'])}</td>"
@@ -887,6 +923,7 @@ table{{width:100%;border-collapse:collapse}}td,th{{padding:4px;text-align:left;b
 <div class=card>Банк: <b>{st['bankroll']:.2f}$</b> (старт {st['start_bankroll']:.2f}$, {roi:+.1f}%)<br>
 За день: {st['day_pnl']:+.2f}$ · Всего: {st['total_pnl']:+.2f}$ · Пик: {st['peak']:.2f}$<br>
 Сделок: {tot} · винрейт {wr} · проигрышей подряд: {st['consec_losses']}<br>
+Проиграно серий до макс. колена: <b>{st.get('series_busts', 0)}</b> (потеряно {st.get('series_bust_loss', 0.0):.2f}$)<br>
 Мартингейл: <b>Шаг {st.get('martingale_step', 0) + 1}/{CFG['martingale_max_steps']}</b> · убыток серии: <b>{st.get('series_loss', 0.0):.2f}$</b> · след. ставка (при p=0.50): ~{next_est:.2f}$</div>
 <div class=card>Настройки: Мартингейл {'ВКЛ' if CFG['martingale_enabled'] else 'ВЫКЛ'} (база {CFG['base_stake_usd']}$ × {CFG['martingale_mult']}, учёт кэфов/профита: {'ДА' if CFG['martingale_cover_losses'] else 'НЕТ'})<br>
 режим {e(CFG['mode'])}, K={CFG['k']} · монеты {e(','.join(CFG['coins']))} · макс. цена {CFG['max_entry_price']}</div>
@@ -945,6 +982,7 @@ def main():
     else:
         log.info('Режим БУМАГИ (деньги не тратятся)')
     STATE = load_state()
+    ensure_csv_format('bot_trades.csv', TRADE_FIELDS)
     if CFG['maker_enabled']:
         FEED.start()                                                  # лента реальных сделок для симуляции лимитных заявок
     start_dashboard()
