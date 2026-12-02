@@ -3,48 +3,14 @@
 Polymarket-бот: SMA50 на рынках "Up or Down" 15 минут. Предназначен для Railway (или любого сервера).
 По умолчанию РЕЖИМ БУМАГИ: ставки симулируются по реальным ценам стакана, деньги не тратятся.
 Все настройки и риск-менеджмент — через переменные окружения (см. README.md).
-Время: Московское (МСК, UTC+3).
 """
 import os, sys, time, json, csv, html, logging, threading
-from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import numpy as np
 import pandas as pd
 import requests
 from tape import FEED
-
-MSK = timezone(timedelta(hours=3))
-
-
-def msk_str(ts=None, fmt='%Y-%m-%d %H:%M:%S'):
-    if ts is None:
-        ts = time.time()
-    return datetime.fromtimestamp(ts, tz=MSK).strftime(fmt)
-
-
-def msk_day(ts=None):
-    return msk_str(ts, '%Y-%m-%d')
-
-
-def to_msk_display(t_str):
-    """Конвертирует старые UTC-строки или уже МСК-строки для отображения в таблице."""
-    s = str(t_str or '').strip()
-    if not s:
-        return ''
-    if s.endswith(' МСК'):
-        return s[5:]
-    try:
-        dt = datetime.strptime(s[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).astimezone(MSK)
-        return dt.strftime('%m-%d %H:%M')
-    except Exception:
-        return s[5:16] if len(s) >= 16 else s
-
-
-class MSKFormatter(logging.Formatter):
-    def formatTime(self, record, datefmt=None):
-        dt = datetime.fromtimestamp(record.created, tz=MSK)
-        return dt.strftime(datefmt or '%Y-%m-%d %H:%M:%S МСК')
 
 
 def env(name, default, cast=str):
@@ -75,7 +41,7 @@ CFG = dict(
     max_drawdown_pct=env('MAX_DRAWDOWN_PCT', 100.0, float),      # просадка от пика, % (100% чтобы серия могла отыграться до конца банка)
     max_consecutive_losses=env('MAX_CONSEC_LOSSES', 6, int),     # стоп при достижении макс. серии проигрышей
     max_trades_per_window=env('MAX_TRADES_PER_WINDOW', 1, int),  # 1 сделка на окно для чистой последовательности Мартингейла
-    max_trades_per_day=env('MAX_TRADES_PER_DAY', 40, int),       # потолок числа ставок за сутки (МСК)
+    max_trades_per_day=env('MAX_TRADES_PER_DAY', 40, int),       # потолок числа ставок за сутки (UTC)
     max_entry_delay_sec=env('MAX_ENTRY_DELAY_SEC', 60, int),     # не ставим, если окно уже идёт дольше (после рестарта)
     coins=[c.strip().upper() for c in env('COINS', 'SOL,ETH,XRP,BTC').split(',') if c.strip()],
     mode=env('MODE', 'contrarian'),                     # contrarian | trend
@@ -318,17 +284,13 @@ def candle_result(coin, window_start):
     return None
 
 
-# ============================ СОСТОЯНИЕ И ПОЛНАЯ ИСТОРИЯ ============================
-TRADE_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'odds', 'shares', 'stake', 'fee', 'step', 'series_loss', 'result', 'pnl', 'live', 'dist']
-
-
+# ============================ СОСТОЯНИЕ ============================
 def new_state():
     b = CFG['bankroll']
     return dict(bankroll=b, start_bankroll=b, peak=b, pending=[], day='', day_start=b, day_pnl=0.0,
                 consec_losses=0, martingale_step=0, series_loss=0.0, max_series_reached=0,
                 halted='', total_pnl=0.0, wins=0, losses=0,
                 placed=[], day_trades=0, last_window=0,
-                history=[],
                 maker=new_maker(b), maker_open=[], maker_pending=[], maker_missed=[])
 
 
@@ -337,55 +299,16 @@ def new_maker(b):
                 stake_sum=0.0, price_sum=0.0, miss_win=0, miss_loss=0)
 
 
-def _sync_history(st):
-    """Синхронизирует полную историю сделок между bot_trades.csv и bot_state.json, чтобы ни одна игра не потерялась."""
-    csv_rows = read_csv('bot_trades.csv')
-    state_rows = st.get('history') or []
-
-    seen = set()
-    merged = []
-    for r in csv_rows + state_rows:
-        key = (str(r.get('coin', '')), str(r.get('window', '')), str(r.get('side', '')), str(r.get('stake', '')))
-        if key in seen:
-            continue
-        seen.add(key)
-        clean = {f: r.get(f, '') for f in TRADE_FIELDS}
-        if not clean.get('odds') and clean.get('price'):
-            p = _f(clean['price'])
-            clean['odds'] = round(1.0 / p, 2) if p > 0 else 0.0
-        if not clean.get('step'):
-            clean['step'] = 1
-        merged.append(clean)
-
-    # Сортируем по окну / времени по возрастанию
-    merged.sort(key=lambda x: (_f(x.get('window')), str(x.get('time', ''))))
-    st['history'] = merged
-
-    # Если в bot_state.json было больше записей, чем в CSV — дописываем полный CSV на диск
-    if len(merged) > len(csv_rows):
-        with open(path('bot_trades.csv'), 'w', newline='', encoding='utf-8') as f:
-            w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
-            w.writeheader()
-            for row in merged:
-                w.writerow(row)
-
-
 def load_state():
     st = new_state()
     STORAGE['existed'] = os.path.exists(path('bot_state.json'))
     if STORAGE['existed']:
-        with open(path('bot_state.json'), 'r', encoding='utf-8') as f:
-            st.update(json.load(f))
+        st.update(json.load(open(path('bot_state.json'))))
         STORAGE['loaded'] = True
-        if abs(st['start_bankroll'] - CFG['bankroll']) > 1e-9:      # сменили BANKROLL -> перезапуск от нового банка, но история сохраняется!
-            log.warning('BANKROLL изменён (%.2f -> %.2f): пересчёт от нового банка (история игр сохранена)', st['start_bankroll'], CFG['bankroll'])
-            keep_pending = st.get('pending', [])
-            keep_history = st.get('history', [])
-            st = new_state()
-            st['pending'] = keep_pending
-            st['history'] = keep_history
-            STORAGE['loaded'] = False
-    _sync_history(st)
+        if abs(st['start_bankroll'] - CFG['bankroll']) > 1e-9:      # сменили BANKROLL -> перезапуск от нового банка
+            log.warning('BANKROLL изменён (%.2f -> %.2f): пересчёт от нового банка', st['start_bankroll'], CFG['bankroll'])
+            keep = st['pending']
+            st = new_state(); st['pending'] = keep; STORAGE['loaded'] = False
     if st.get('maker_open'):
         log.warning('Открытые лимитные заявки (мейкер) до рестарта сброшены: %d', len(st['maker_open']))
     st['maker_open'] = []                                            # состояние ленты после рестарта потеряно
@@ -398,44 +321,22 @@ def load_state():
 
 def save_state(st):
     with LOCK:
-        tmp = path('bot_state.json.tmp')
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(st, f, indent=1, ensure_ascii=False)
-        os.replace(tmp, path('bot_state.json'))
+        json.dump(st, open(path('bot_state.json'), 'w'), indent=1)
 
 
-def log_trade(st, row):
-    # Пишем и в CSV (с учётом старых колонок если файл уже существовал), и в полную историю в state
-    p = path('bot_trades.csv')
-    existing_fields = None
-    if os.path.exists(p):
-        with open(p, 'r', encoding='utf-8') as f:
-            reader = csv.reader(f)
-            existing_fields = next(reader, None)
-
-    if existing_fields and existing_fields != TRADE_FIELDS:
-        # Переписываем CSV с расширенным списком колонок, сохраняя все предыдущие сделки
-        old_rows = read_csv('bot_trades.csv')
-        with open(p, 'w', newline='', encoding='utf-8') as f:
-            w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
+TRADE_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'odds', 'shares', 'stake', 'fee', 'step', 'series_loss', 'result', 'pnl', 'live', 'dist']
+def log_trade(row):
+    new = not os.path.exists(path('bot_trades.csv'))
+    with open(path('bot_trades.csv'), 'a', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
+        if new:
             w.writeheader()
-            for r in old_rows:
-                w.writerow({k: r.get(k, '') for k in TRADE_FIELDS})
-            w.writerow(row)
-    else:
-        new = not os.path.exists(p)
-        with open(p, 'a', newline='', encoding='utf-8') as f:
-            w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
-            if new:
-                w.writeheader()
-            w.writerow(row)
-
-    st.setdefault('history', []).append(row)
+        w.writerow(row)
 
 
 # ============================ РИСК ============================
 def risk_ok(st):
-    day = msk_day()
+    day = time.strftime('%Y-%m-%d', time.gmtime())
     if st['day'] != day:
         st['day'] = day; st['day_pnl'] = 0.0; st['day_start'] = st['bankroll']; st['day_trades'] = 0
         if st['halted'].startswith('daily'):
@@ -443,7 +344,7 @@ def risk_ok(st):
     if CFG['pause']:
         return False, 'PAUSE=true'
     if st.get('day_trades', 0) >= CFG['max_trades_per_day']:
-        return False, f"достигнут лимит {CFG['max_trades_per_day']} ставок за сутки (МСК)"
+        return False, f"достигнут лимит {CFG['max_trades_per_day']} ставок за сутки"
     if st['halted'].startswith('drawdown') or st['halted'].startswith('losses') or st['halted'].startswith('martingale'):
         return False, st['halted']
     daily_limit = st['day_start'] * CFG['max_daily_loss_pct'] / 100.0
@@ -542,11 +443,11 @@ def settle_pending(st, now):
             st['max_series_reached'] = max(st.get('max_series_reached', 0), st['martingale_step'])
 
         odds = round(1.0 / p['price'], 2) if p['price'] > 0 else 0.0
-        log_trade(st, dict(time=msk_str(now, '%Y-%m-%d %H:%M:%S МСК'), coin=p['coin'], side=p['side'],
-                           window=p['start'], price=round(p['price'], 4), odds=odds, shares=round(p['shares'], 2),
-                           stake=round(p['stake'], 2), fee=round(p['fee'], 4), step=step_used + 1,
-                           series_loss=round(st.get('series_loss', 0.0), 2), result=res, pnl=round(pnl, 4),
-                           live=p['live'], dist=round(p['dist'], 2)))
+        log_trade(dict(time=time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now)), coin=p['coin'], side=p['side'],
+                       window=p['start'], price=round(p['price'], 4), odds=odds, shares=round(p['shares'], 2),
+                       stake=round(p['stake'], 2), fee=round(p['fee'], 4), step=step_used + 1,
+                       series_loss=round(st.get('series_loss', 0.0), 2), result=res, pnl=round(pnl, 4),
+                       live=p['live'], dist=round(p['dist'], 2)))
         notify(f"{'✅' if win else '❌'} {p['coin']} {p['side']} (шаг {step_used + 1}, кэф {odds:.2f}) {pnl:+.2f}$ | "
                f"банк {st['bankroll']:.2f}$ | убыток серии {st.get('series_loss', 0.0):.2f}$"
                f"{' (LIVE: забери выигрыш на сайте)' if p['live'] and win else ''}")
@@ -656,7 +557,7 @@ def process_window(st, window_start, live):
                     fee = taker_fee(shares, price, mk['fee']['rate'], mk['fee']['exp'])
             if key not in st['placed']:
                 st['placed'].append(key)
-            st['placed'] = st['placed'][-2000:]
+            st['placed'] = st['placed'][-400:]
             cur_step = st.get('martingale_step', 0)
             odds = round(1.0 / price, 2) if price > 0 else 0.0
             st['pending'].append(dict(coin=coin, side=side, start=window_start, price=price, shares=shares,
@@ -678,7 +579,7 @@ MAKER_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'shares', 'stake', 'r
 
 def log_maker(row):
     new = not os.path.exists(path('bot_maker_trades.csv'))
-    with open(path('bot_maker_trades.csv'), 'a', newline='', encoding='utf-8') as f:
+    with open(path('bot_maker_trades.csv'), 'a', newline='') as f:
         w = csv.DictWriter(f, fieldnames=MAKER_FIELDS)
         if new:
             w.writeheader()
@@ -711,7 +612,7 @@ def place_maker_orders(st, cands, window_start):
             if shares < min_shares:
                 shares = min_shares
             st['placed'].append(key)
-            st['placed'] = st['placed'][-2000:]
+            st['placed'] = st['placed'][-400:]
             FEED.subscribe([token])
             seq = FEED.cur_seq()
             lvl = level_size(bids, price)
@@ -814,7 +715,7 @@ def settle_maker(st, now):
         m['bank'] += pnl; m['pnl'] += pnl; m['peak'] = max(m['peak'], m['bank'])
         m['wins' if win else 'losses'] += 1
         m['stake_sum'] += p['stake']; m['price_sum'] += p['price']
-        log_maker(dict(time=msk_str(now, '%Y-%m-%d %H:%M:%S МСК'), coin=p['coin'], side=p['side'],
+        log_maker(dict(time=time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now)), coin=p['coin'], side=p['side'],
                        window=p['start'], price=round(p['price'], 4), shares=round(p['shares'], 2),
                        stake=round(p['stake'], 2), result=res, pnl=round(pnl, 4), dist=round(p['dist'], 2)))
     st['maker_pending'] = keep
@@ -833,20 +734,19 @@ def settle_maker(st, now):
 
 
 # ============================ ВЕБ-ПАНЕЛЬ ============================
+def read_trades(n=25):
+    if not os.path.exists(path('bot_trades.csv')):
+        return []
+    with open(path('bot_trades.csv')) as f:
+        return list(csv.DictReader(f))[-n:][::-1]
+
+
 def read_csv(fname):
     p = path(fname)
     if not os.path.exists(p):
         return []
-    with open(p, 'r', encoding='utf-8') as f:
+    with open(p) as f:
         return list(csv.DictReader(f))
-
-
-def get_all_trades(st):
-    """Возвращает ВСЮ историю игр (от новых к старым) без обрезки по количеству."""
-    rows = read_csv('bot_trades.csv')
-    if len(st.get('history') or []) > len(rows):
-        rows = st['history']
-    return list(rows)[::-1]
 
 
 def _f(x, default=0.0):
@@ -957,29 +857,17 @@ def render(st, trades):
     roi = (st['bankroll'] / st['start_bankroll'] - 1) * 100 if st['start_bankroll'] else 0
     status = f"⛔ ОСТАНОВЛЕН: {e(st['halted'])}" if st['halted'] else ('⏸ PAUSE' if CFG['pause'] else '🟢 работает')
     next_est = calc_target_stake(st, est_price=0.50, fee_rate=CFG['fee_rate'])
-    total_hist = len(trades)
-    rows_list = []
-    for idx, t in enumerate(trades):
-        num = total_hist - idx
-        t_disp = to_msk_display(t.get('time', ''))
-        p_val = _f(t.get('price'))
-        odds_val = t.get('odds') or (f"{1.0 / p_val:.2f}" if p_val > 0 else '—')
-        pnl_val = _f(t.get('pnl'))
-        res_str = str(t.get('result', '')).upper()
-        rows_list.append(
-            f"<tr><td>{num}</td><td>{e(t_disp)}</td><td>{e(str(t.get('coin', '')))}</td>"
-            f"<td>{e(str(t.get('side', '')))}→{e(res_str)}</td><td>{e(str(t.get('price', '')))} ({e(str(odds_val))})</td>"
-            f"<td>{e(str(t.get('step', '1')))}</td><td>{e(str(t.get('stake', '')))}</td>"
-            f"<td class='{'g' if pnl_val > 0 else 'r'}'>{pnl_val:+.2f}</td></tr>"
-        )
-    rows = ''.join(rows_list) if rows_list else '<tr><td colspan=8 class=dim>История игр пока пуста</td></tr>'
+    rows = ''.join(
+        f"<tr><td>{e(t['time'][5:16])}</td><td>{e(t['coin'])}</td><td>{e(t['side'])}</td><td>{e(t['price'])}</td>"
+        f"<td>{e(t.get('step', '1'))}</td><td>{e(t['stake'])}</td>"
+        f"<td class='{'g' if float(t['pnl']) > 0 else 'r'}'>{e(t['pnl'])}</td></tr>" for t in trades)
     try:
         import mm_sim
         mm_html = mm_sim.render_card() if mm_sim.CFG['enabled'] else ''
     except Exception:
         mm_html = ''
     try:
-        all_rows = list(trades)[::-1]
+        all_rows = read_csv('bot_trades.csv')
         compare_html = render_compare(st, all_rows)
         breakdown_html = render_breakdown(all_rows)
     except Exception as ex:
@@ -989,28 +877,21 @@ def render(st, trades):
     stor = ('том смонтирован ✓' if mounted else ('папка есть, но это НЕ том — данные пропадут при обновлении' if d not in ('.', '')
             else 'DATA_DIR не задан — данные пропадут при обновлении'))
     stor_html = f"Хранилище: {e(d)} · {stor} · состояние при старте: {'загружено' if STORAGE['loaded'] else 'создано заново'}"
-    pend = ''.join(
-        f"<li>{e(p['coin'])} {e(p['side'])} [Шаг {p.get('step', 0) + 1}] {p['stake']:.2f}$ @ {p['price']:.3f} "
-        f"(окно {msk_str(p['start'], '%H:%M')}–{msk_str(p['start'] + CFG['window_sec'], '%H:%M МСК')})</li>"
-        for p in st['pending']
-    ) or '<li>нет</li>'
-    now_msk = msk_str(time.time(), '%d.%m.%Y %H:%M:%S МСК')
+    pend = ''.join(f"<li>{e(p['coin'])} {e(p['side'])} [Шаг {p.get('step', 0) + 1}] {p['stake']:.2f}$ @ {p['price']:.3f}</li>"
+                   for p in st['pending']) or '<li>нет</li>'
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <meta http-equiv=refresh content=30><title>Polymarket bot</title><style>
 body{{font:15px system-ui;background:#111;color:#eee;margin:12px}}h2{{margin:.3em 0}}.card{{background:#1c1c1e;border-radius:10px;padding:10px;margin:8px 0}}
-.hist-box{{max-height:520px;overflow-y:auto;margin-top:6px}}
-table{{width:100%;border-collapse:collapse}}td,th{{padding:4px;text-align:left;border-bottom:1px solid #333;font-size:13px}}
-thead th{{position:sticky;top:0;background:#1c1c1e;z-index:1}}.g{{color:#4ade80}}.r{{color:#f87171}}.dim{{color:#999;font-size:12px}}</style></head><body>
-<h2>Polymarket SMA-бот — {'LIVE' if CFG['live'] else 'PAPER'}</h2><div class=card>{status} · время: <b>{now_msk}</b></div>
+table{{width:100%;border-collapse:collapse}}td,th{{padding:4px;text-align:left;border-bottom:1px solid #333;font-size:13px}}.g{{color:#4ade80}}.r{{color:#f87171}}.dim{{color:#999;font-size:12px}}</style></head><body>
+<h2>Polymarket SMA-бот — {'LIVE' if CFG['live'] else 'PAPER'}</h2><div class=card>{status}</div>
 <div class=card>Банк: <b>{st['bankroll']:.2f}$</b> (старт {st['start_bankroll']:.2f}$, {roi:+.1f}%)<br>
-За день (МСК): {st['day_pnl']:+.2f}$ · Всего: {st['total_pnl']:+.2f}$ · Пик: {st['peak']:.2f}$<br>
+За день: {st['day_pnl']:+.2f}$ · Всего: {st['total_pnl']:+.2f}$ · Пик: {st['peak']:.2f}$<br>
 Сделок: {tot} · винрейт {wr} · проигрышей подряд: {st['consec_losses']}<br>
 Мартингейл: <b>Шаг {st.get('martingale_step', 0) + 1}/{CFG['martingale_max_steps']}</b> · убыток серии: <b>{st.get('series_loss', 0.0):.2f}$</b> · след. ставка (при p=0.50): ~{next_est:.2f}$</div>
 <div class=card>Настройки: Мартингейл {'ВКЛ' if CFG['martingale_enabled'] else 'ВЫКЛ'} (база {CFG['base_stake_usd']}$ × {CFG['martingale_mult']}, учёт кэфов/профита: {'ДА' if CFG['martingale_cover_losses'] else 'НЕТ'})<br>
 режим {e(CFG['mode'])}, K={CFG['k']} · монеты {e(','.join(CFG['coins']))} · макс. цена {CFG['max_entry_price']}</div>
 <div class=card>Открытые ставки:<ul>{pend}</ul></div>
-<div class=card><b>Вся история игр ({total_hist} шт., время МСК)</b>
-<div class=hist-box><table><thead><tr><th>#</th><th>МСК</th><th>монета</th><th>ставка→итог</th><th>цена (кэф)</th><th>шаг</th><th>$</th><th>pnl</th></tr></thead><tbody>{rows}</tbody></table></div></div>
+<div class=card><table><tr><th>UTC</th><th>монета</th><th>сторона</th><th>цена</th><th>шаг</th><th>$</th><th>pnl</th></tr>{rows}</table></div>
 {compare_html}
 {breakdown_html}
 {mm_html}
@@ -1029,15 +910,12 @@ class Handler(BaseHTTPRequestHandler):
         if CFG['dash_token'] and tok != CFG['dash_token']:
             self.send_response(401); self.end_headers(); self.wfile.write(b'unauthorized'); return
         if u.path in ('/trades.csv', '/maker.csv'):
-            if u.path == '/trades.csv':
-                with LOCK:
-                    _sync_history(STATE)
             p = path('bot_trades.csv' if u.path == '/trades.csv' else 'bot_maker_trades.csv')
             data = open(p, 'rb').read() if os.path.exists(p) else b''
             self.send_response(200); self.send_header('Content-Type', 'text/csv; charset=utf-8'); self.end_headers()
             self.wfile.write(data); return
         with LOCK:
-            body = render(STATE, get_all_trades(STATE)).encode('utf-8')
+            body = render(STATE, read_trades()).encode()
         self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()
         self.wfile.write(body)
 
@@ -1055,9 +933,7 @@ def start_dashboard():
 # ============================ ОСНОВНОЙ ЦИКЛ ============================
 def main():
     global STATE
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(MSKFormatter('%(asctime)s %(levelname)s %(message)s'))
-    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
     live = None
     if CFG['live']:
         if os.environ.get('CONFIRM_LIVE') != 'YES' or not os.environ.get('POLY_PRIVATE_KEY'):
