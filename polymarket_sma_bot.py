@@ -3,14 +3,48 @@
 Polymarket-бот: SMA50 на рынках "Up or Down" 15 минут. Предназначен для Railway (или любого сервера).
 По умолчанию РЕЖИМ БУМАГИ: ставки симулируются по реальным ценам стакана, деньги не тратятся.
 Все настройки и риск-менеджмент — через переменные окружения (см. README.md).
+Время: Московское (МСК, UTC+3).
 """
 import os, sys, time, json, csv, html, logging, threading
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import numpy as np
 import pandas as pd
 import requests
 from tape import FEED
+
+MSK = timezone(timedelta(hours=3))
+
+
+def msk_str(ts=None, fmt='%Y-%m-%d %H:%M:%S'):
+    if ts is None:
+        ts = time.time()
+    return datetime.fromtimestamp(ts, tz=MSK).strftime(fmt)
+
+
+def msk_day(ts=None):
+    return msk_str(ts, '%Y-%m-%d')
+
+
+def to_msk_display(t_str):
+    """Конвертирует старые UTC-строки или уже МСК-строки для отображения в таблице."""
+    s = str(t_str or '').strip()
+    if not s:
+        return ''
+    if s.endswith(' МСК'):
+        return s[5:]
+    try:
+        dt = datetime.strptime(s[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).astimezone(MSK)
+        return dt.strftime('%m-%d %H:%M')
+    except Exception:
+        return s[5:16] if len(s) >= 16 else s
+
+
+class MSKFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created, tz=MSK)
+        return dt.strftime(datefmt or '%Y-%m-%d %H:%M:%S МСК')
 
 
 def env(name, default, cast=str):
@@ -29,14 +63,19 @@ def env(name, default, cast=str):
 CFG = dict(
     live=env('LIVE', False, bool),                      # LIVE=true + CONFIRM_LIVE=YES -> реальные деньги
     pause=env('PAUSE', False, bool),                    # PAUSE=true -> новые ставки не открываются
-    bankroll=env('BANKROLL', 100.0, float),             # твой банк, $ (смена значения = пересчёт от нового банка)
-    stake_pct=env('STAKE_PCT', 3.0, float),             # ставка = % от ТЕКУЩЕГО банка
-    max_stake_usd=env('MAX_STAKE_USD', 25.0, float),    # потолок ставки в $ (ликвидность), 0 = без потолка
-    max_daily_loss_pct=env('MAX_DAILY_LOSS_PCT', 10.0, float),   # дневной лимит убытка, % от банка на начало суток (UTC)
-    max_drawdown_pct=env('MAX_DRAWDOWN_PCT', 30.0, float),       # просадка от пика -> полная остановка
-    max_consecutive_losses=env('MAX_CONSEC_LOSSES', 8, int),
-    max_trades_per_window=env('MAX_TRADES_PER_WINDOW', 2, int),  # монеты коррелируют
-    max_trades_per_day=env('MAX_TRADES_PER_DAY', 40, int),       # потолок числа ставок за сутки (UTC)
+    bankroll=env('BANKROLL', 160.0, float),             # твой банк, $ (по умолчанию 160$)
+    martingale_enabled=env('MARTINGALE_ENABLED', True, bool),  # включить систему Мартингейла
+    base_stake_usd=env('BASE_STAKE_USD', 2.5, float),   # начальная ставка в $ (по умолчанию 2.5$)
+    martingale_mult=env('MARTINGALE_MULT', 2.0, float), # множитель ставки после проигрыша (x2)
+    martingale_cover_losses=env('MARTINGALE_COVER_LOSSES', True, bool),  # учитывать накопленный убыток серии и кэфы (цену входа + комиссию)
+    martingale_max_steps=env('MARTINGALE_MAX_STEPS', 6, int),  # макс. шагов в серии (2.5 -> 5 -> 10 -> 20 -> 40 -> 80 = 157.5$ <= 160$)
+    stake_pct=env('STAKE_PCT', 3.0, float),             # резервный % от банка (если MARTINGALE_ENABLED=false)
+    max_stake_usd=env('MAX_STAKE_USD', 160.0, float),   # потолок ставки в $ (0 = без потолка)
+    max_daily_loss_pct=env('MAX_DAILY_LOSS_PCT', 100.0, float),  # дневной лимит убытка, % (100% чтобы не резал серию Мартингейла)
+    max_drawdown_pct=env('MAX_DRAWDOWN_PCT', 100.0, float),      # просадка от пика, % (100% чтобы серия могла отыграться до конца банка)
+    max_consecutive_losses=env('MAX_CONSEC_LOSSES', 6, int),     # стоп при достижении макс. серии проигрышей
+    max_trades_per_window=env('MAX_TRADES_PER_WINDOW', 1, int),  # 1 сделка на окно для чистой последовательности Мартингейла
+    max_trades_per_day=env('MAX_TRADES_PER_DAY', 40, int),       # потолок числа ставок за сутки (МСК)
     max_entry_delay_sec=env('MAX_ENTRY_DELAY_SEC', 60, int),     # не ставим, если окно уже идёт дольше (после рестарта)
     coins=[c.strip().upper() for c in env('COINS', 'SOL,ETH,XRP,BTC').split(',') if c.strip()],
     mode=env('MODE', 'contrarian'),                     # contrarian | trend
@@ -127,11 +166,56 @@ def fee_params(raw):
     return dict(rate=rate, exp=exp, src=src)
 
 
-def stake_usd(bankroll):
-    s = bankroll * CFG['stake_pct'] / 100.0
+def calc_target_stake(st, est_price=0.50, fee_rate=0.0, fee_exp=1.0):
+    """
+    Расчёт целевой ставки с учётом Мартингейла, накопленного убытка серии и кэфа (цены акции + комиссии).
+    На Polymarket покупка акций по цене `p` эквивалентна кэфу `1 / p`.
+    Чистая прибыль при выигрыше: shares * (1 - p) - fee = stake * ((1 - p) / p - fee_per_dollar).
+    """
+    bankroll = st['bankroll']
+    if not CFG['martingale_enabled']:
+        s = bankroll * CFG['stake_pct'] / 100.0
+        if CFG['max_stake_usd'] > 0:
+            s = min(s, CFG['max_stake_usd'])
+        return s
+
+    step = st.get('martingale_step', 0)
+    series_loss = st.get('series_loss', 0.0)
+    base = CFG['base_stake_usd']
+    mult = CFG['martingale_mult']
+
+    # Классический шаг Мартингейла: 2.5 -> 5.0 -> 10.0 -> 20.0 -> 40.0 -> 80.0
+    classic_stake = base * (mult ** step)
+
+    if step == 0 or series_loss <= 0 or not CFG['martingale_cover_losses']:
+        target = classic_stake
+    else:
+        # Учёт кэфов (цены p) и комиссии: считаем, сколько нужно поставить,
+        # чтобы при победе отбить весь series_loss + получить целевую прибыль базовой ставки!
+        p = max(0.05, min(0.95, est_price))
+        fee_factor = (fee_rate * (p * (1.0 - p)) ** fee_exp) / p
+        net_profit_mult = (1.0 - p) / p - fee_factor  # чистый профит на 1$ ставки при победе
+
+        # Целевая прибыль от базовой ставки при текущем кэфе (минимум 0.5 * base, если кэф низкий)
+        base_target_profit = max(base * 0.5, base * net_profit_mult)
+
+        if net_profit_mult > 0.05:
+            recovery_stake = (series_loss + base_target_profit) / net_profit_mult
+            # Берём максимум между классическим x2 и ставкой полного отыгрыша с учётом кэфа
+            target = max(classic_stake, recovery_stake)
+        else:
+            target = classic_stake
+
     if CFG['max_stake_usd'] > 0:
-        s = min(s, CFG['max_stake_usd'])
-    return s
+        target = min(target, CFG['max_stake_usd'])
+
+    # Не ставим больше доступного свободного баланса (с небольшим запасом под комиссию)
+    exposure = sum(p['stake'] + p['fee'] for p in st.get('pending', []))
+    free_bank = max(0.0, bankroll - exposure)
+    if target > free_bank * 0.96:
+        target = free_bank * 0.96
+
+    return round(target, 2)
 
 
 # ============================ ДАННЫЕ ============================
@@ -234,12 +318,17 @@ def candle_result(coin, window_start):
     return None
 
 
-# ============================ СОСТОЯНИЕ ============================
+# ============================ СОСТОЯНИЕ И ПОЛНАЯ ИСТОРИЯ ============================
+TRADE_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'odds', 'shares', 'stake', 'fee', 'step', 'series_loss', 'result', 'pnl', 'live', 'dist']
+
+
 def new_state():
     b = CFG['bankroll']
     return dict(bankroll=b, start_bankroll=b, peak=b, pending=[], day='', day_start=b, day_pnl=0.0,
-                consec_losses=0, halted='', total_pnl=0.0, wins=0, losses=0,
+                consec_losses=0, martingale_step=0, series_loss=0.0, max_series_reached=0,
+                halted='', total_pnl=0.0, wins=0, losses=0,
                 placed=[], day_trades=0, last_window=0,
+                history=[],
                 maker=new_maker(b), maker_open=[], maker_pending=[], maker_missed=[])
 
 
@@ -248,43 +337,105 @@ def new_maker(b):
                 stake_sum=0.0, price_sum=0.0, miss_win=0, miss_loss=0)
 
 
+def _sync_history(st):
+    """Синхронизирует полную историю сделок между bot_trades.csv и bot_state.json, чтобы ни одна игра не потерялась."""
+    csv_rows = read_csv('bot_trades.csv')
+    state_rows = st.get('history') or []
+
+    seen = set()
+    merged = []
+    for r in csv_rows + state_rows:
+        key = (str(r.get('coin', '')), str(r.get('window', '')), str(r.get('side', '')), str(r.get('stake', '')))
+        if key in seen:
+            continue
+        seen.add(key)
+        clean = {f: r.get(f, '') for f in TRADE_FIELDS}
+        if not clean.get('odds') and clean.get('price'):
+            p = _f(clean['price'])
+            clean['odds'] = round(1.0 / p, 2) if p > 0 else 0.0
+        if not clean.get('step'):
+            clean['step'] = 1
+        merged.append(clean)
+
+    # Сортируем по окну / времени по возрастанию
+    merged.sort(key=lambda x: (_f(x.get('window')), str(x.get('time', ''))))
+    st['history'] = merged
+
+    # Если в bot_state.json было больше записей, чем в CSV — дописываем полный CSV на диск
+    if len(merged) > len(csv_rows):
+        with open(path('bot_trades.csv'), 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
+            w.writeheader()
+            for row in merged:
+                w.writerow(row)
+
+
 def load_state():
     st = new_state()
     STORAGE['existed'] = os.path.exists(path('bot_state.json'))
     if STORAGE['existed']:
-        st.update(json.load(open(path('bot_state.json'))))
+        with open(path('bot_state.json'), 'r', encoding='utf-8') as f:
+            st.update(json.load(f))
         STORAGE['loaded'] = True
-        if abs(st['start_bankroll'] - CFG['bankroll']) > 1e-9:      # сменили BANKROLL -> перезапуск от нового банка
-            log.warning('BANKROLL изменён (%.2f -> %.2f): пересчёт от нового банка', st['start_bankroll'], CFG['bankroll'])
-            keep = st['pending']
-            st = new_state(); st['pending'] = keep; STORAGE['loaded'] = False
+        if abs(st['start_bankroll'] - CFG['bankroll']) > 1e-9:      # сменили BANKROLL -> перезапуск от нового банка, но история сохраняется!
+            log.warning('BANKROLL изменён (%.2f -> %.2f): пересчёт от нового банка (история игр сохранена)', st['start_bankroll'], CFG['bankroll'])
+            keep_pending = st.get('pending', [])
+            keep_history = st.get('history', [])
+            st = new_state()
+            st['pending'] = keep_pending
+            st['history'] = keep_history
+            STORAGE['loaded'] = False
+    _sync_history(st)
     if st.get('maker_open'):
         log.warning('Открытые лимитные заявки (мейкер) до рестарта сброшены: %d', len(st['maker_open']))
     st['maker_open'] = []                                            # состояние ленты после рестарта потеряно
     if env('RESET_HALT', False, bool):                              # снять остановку по риску
-        st['halted'] = ''; st['consec_losses'] = 0; st['peak'] = st['bankroll']
-        log.warning('RESET_HALT: остановка снята, пик банка = %.2f$ (потом удали переменную RESET_HALT)', st['bankroll'])
+        st['halted'] = ''; st['consec_losses'] = 0; st['martingale_step'] = 0; st['series_loss'] = 0.0
+        st['peak'] = st['bankroll']
+        log.warning('RESET_HALT: остановка и серия Мартингейла сброшены, пик банка = %.2f$', st['bankroll'])
     return st
 
 
 def save_state(st):
     with LOCK:
-        json.dump(st, open(path('bot_state.json'), 'w'), indent=1)
+        tmp = path('bot_state.json.tmp')
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(st, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, path('bot_state.json'))
 
 
-TRADE_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'shares', 'stake', 'fee', 'result', 'pnl', 'live', 'dist']
-def log_trade(row):
-    new = not os.path.exists(path('bot_trades.csv'))
-    with open(path('bot_trades.csv'), 'a', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
-        if new:
+def log_trade(st, row):
+    # Пишем и в CSV (с учётом старых колонок если файл уже существовал), и в полную историю в state
+    p = path('bot_trades.csv')
+    existing_fields = None
+    if os.path.exists(p):
+        with open(p, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            existing_fields = next(reader, None)
+
+    if existing_fields and existing_fields != TRADE_FIELDS:
+        # Переписываем CSV с расширенным списком колонок, сохраняя все предыдущие сделки
+        old_rows = read_csv('bot_trades.csv')
+        with open(p, 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
             w.writeheader()
-        w.writerow(row)
+            for r in old_rows:
+                w.writerow({k: r.get(k, '') for k in TRADE_FIELDS})
+            w.writerow(row)
+    else:
+        new = not os.path.exists(p)
+        with open(p, 'a', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+
+    st.setdefault('history', []).append(row)
 
 
 # ============================ РИСК ============================
 def risk_ok(st):
-    day = time.strftime('%Y-%m-%d', time.gmtime())
+    day = msk_day()
     if st['day'] != day:
         st['day'] = day; st['day_pnl'] = 0.0; st['day_start'] = st['bankroll']; st['day_trades'] = 0
         if st['halted'].startswith('daily'):
@@ -292,15 +443,19 @@ def risk_ok(st):
     if CFG['pause']:
         return False, 'PAUSE=true'
     if st.get('day_trades', 0) >= CFG['max_trades_per_day']:
-        return False, f"достигнут лимит {CFG['max_trades_per_day']} ставок за сутки"
-    if st['halted'].startswith('drawdown') or st['halted'].startswith('losses'):
+        return False, f"достигнут лимит {CFG['max_trades_per_day']} ставок за сутки (МСК)"
+    if st['halted'].startswith('drawdown') or st['halted'].startswith('losses') or st['halted'].startswith('martingale'):
         return False, st['halted']
     daily_limit = st['day_start'] * CFG['max_daily_loss_pct'] / 100.0
-    if st['day_pnl'] <= -daily_limit:
+    if CFG['max_daily_loss_pct'] < 100.0 and st['day_pnl'] <= -daily_limit:
         st['halted'] = f'daily: убыток за день {st["day_pnl"]:.2f}$ >= лимита {daily_limit:.2f}$'
         return False, st['halted']
-    if st['bankroll'] <= st['peak'] * (1 - CFG['max_drawdown_pct'] / 100.0):
+    if CFG['max_drawdown_pct'] < 100.0 and st['bankroll'] <= st['peak'] * (1 - CFG['max_drawdown_pct'] / 100.0):
         st['halted'] = f'drawdown: просадка от пика {st["peak"]:.2f}$ больше {CFG["max_drawdown_pct"]}%'
+        notify('⛔ ' + st['halted'])
+        return False, st['halted']
+    if CFG['martingale_enabled'] and st.get('martingale_step', 0) >= CFG['martingale_max_steps']:
+        st['halted'] = f'martingale: достигнут лимит {CFG["martingale_max_steps"]} колен (убыток серии {st.get("series_loss", 0):.2f}$)'
         notify('⛔ ' + st['halted'])
         return False, st['halted']
     if st['consec_losses'] >= CFG['max_consecutive_losses']:
@@ -369,12 +524,31 @@ def settle_pending(st, now):
         st['bankroll'] += pnl; st['day_pnl'] += pnl; st['total_pnl'] += pnl
         st['peak'] = max(st['peak'], st['bankroll'])
         st['wins' if win else 'losses'] += 1
-        st['consec_losses'] = 0 if win else st['consec_losses'] + 1
-        log_trade(dict(time=time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now)), coin=p['coin'], side=p['side'],
-                       window=p['start'], price=round(p['price'], 4), shares=round(p['shares'], 2),
-                       stake=round(p['stake'], 2), fee=round(p['fee'], 4), result=res, pnl=round(pnl, 4),
-                       live=p['live'], dist=round(p['dist'], 2)))
-        notify(f"{'✅' if win else '❌'} {p['coin']} {p['side']} {pnl:+.2f}$ | банк {st['bankroll']:.2f}$ | день {st['day_pnl']:+.2f}$"
+
+        step_used = p.get('step', st.get('martingale_step', 0))
+        if win:
+            st['consec_losses'] = 0
+            # Если чистый профит перекрыл убыток серии (или нет других открытых сделок в серии) — сбрасываем серию
+            if pnl >= st.get('series_loss', 0.0) - 0.05:
+                st['martingale_step'] = 0
+                st['series_loss'] = 0.0
+            else:
+                st['series_loss'] = max(0.0, st.get('series_loss', 0.0) - pnl)
+                st['martingale_step'] = max(0, st.get('martingale_step', 1) - 1)
+        else:
+            st['consec_losses'] += 1
+            st['martingale_step'] = st.get('martingale_step', 0) + 1
+            st['series_loss'] = st.get('series_loss', 0.0) + abs(pnl)
+            st['max_series_reached'] = max(st.get('max_series_reached', 0), st['martingale_step'])
+
+        odds = round(1.0 / p['price'], 2) if p['price'] > 0 else 0.0
+        log_trade(st, dict(time=msk_str(now, '%Y-%m-%d %H:%M:%S МСК'), coin=p['coin'], side=p['side'],
+                           window=p['start'], price=round(p['price'], 4), odds=odds, shares=round(p['shares'], 2),
+                           stake=round(p['stake'], 2), fee=round(p['fee'], 4), step=step_used + 1,
+                           series_loss=round(st.get('series_loss', 0.0), 2), result=res, pnl=round(pnl, 4),
+                           live=p['live'], dist=round(p['dist'], 2)))
+        notify(f"{'✅' if win else '❌'} {p['coin']} {p['side']} (шаг {step_used + 1}, кэф {odds:.2f}) {pnl:+.2f}$ | "
+               f"банк {st['bankroll']:.2f}$ | убыток серии {st.get('series_loss', 0.0):.2f}$"
                f"{' (LIVE: забери выигрыш на сайте)' if p['live'] and win else ''}")
     st['pending'] = keep
 
@@ -383,6 +557,11 @@ def process_window(st, window_start, live):
     ok, why = risk_ok(st)
     if not ok:
         log.warning('Новые ставки не открываем: %s', why); return
+    # Если включён Мартингейл и уже есть нерассчитанная ставка в pending — ждём её исхода, чтобы знать размер следующей ставки
+    if CFG['martingale_enabled'] and len(st.get('pending', [])) > 0:
+        log.info('Мартингейл: ждём расчёта текущей открытой сделки перед следующим шагом')
+        return
+
     cands = []
     for coin in CFG['coins']:
         try:
@@ -393,7 +572,7 @@ def process_window(st, window_start, live):
         except Exception as e:
             log.warning('%s: ошибка данных: %s', coin, e)
     cands.sort(reverse=True)
-    placed = sum(1 for k in st['placed'] if not k.startswith('m:') and k.endswith(f':{window_start}'))   # уже сделанные в этом окне (с учётом рестарта)
+    placed = sum(1 for k in st['placed'] if not k.startswith('m:') and k.endswith(f':{window_start}'))
     for _, coin, side, dist in cands:
         if placed >= CFG['max_trades_per_window'] or st['day_trades'] >= CFG['max_trades_per_day']:
             break
@@ -409,20 +588,56 @@ def process_window(st, window_start, live):
             if not asks:
                 log.info('%s: пустой стакан', coin); continue
             min_shares = float(mk['raw'].get('orderMinSize') or CFG['min_shares'])
-            target = stake_usd(st['bankroll'])
-            shares = round(target / asks[0][0], 2)
-            if shares < min_shares:
-                log.warning('%s: ставка %.2f$ (%.1f%% банка) меньше минимального ордера (%.0f акций ≈ %.2f$) — пропуск. '
-                            'Увеличь STAKE_PCT или банк.', coin, target, CFG['stake_pct'], min_shares, min_shares * asks[0][0])
+
+            # Предварительная оценка цены по лучшему уровню стакана для расчёта ставки Мартингейла с учётом кэфа и комиссии
+            est_price = asks[0][0]
+            if est_price > CFG['max_entry_price']:
+                log.info('%s %s: лучшая цена %.3f > max %.2f — пропуск', coin, side, est_price, CFG['max_entry_price'])
                 continue
+
+            target = calc_target_stake(st, est_price=est_price, fee_rate=mk['fee']['rate'], fee_exp=mk['fee']['exp'])
+            shares = round(target / est_price, 2)
+            if shares < min_shares:
+                # На Polymarket минимум 5 акций. Если начальная ставка 2.5$ при цене 0.52 даёт 4.81 акций,
+                # подтягиваем до min_shares, если это не превышает допустимый лимит и свободный банк
+                min_cost = min_shares * est_price
+                if min_cost <= max(target * 1.15, 2.80) and min_cost <= st['bankroll']:
+                    log.info('%s: подтягиваем ордер до минимума биржи %.0f акций (%.2f$ вместо %.2f$)',
+                             coin, min_shares, min_cost, target)
+                    shares = min_shares
+                else:
+                    log.warning('%s: ставка %.2f$ меньше минимального ордера (%.0f акций ≈ %.2f$) — пропуск.',
+                                coin, target, min_shares, min_cost)
+                    continue
+
             price, worst = avg_buy_price(asks, shares, CFG['max_entry_price'])
             if price is None:
                 log.info('%s %s: цена выше %.2f или нет глубины — пропуск', coin, side, CFG['max_entry_price']); continue
+
+            # Пересчитываем точное количество акций под среднюю цену исполнения с учётом кэфа и комиссии
+            target_exact = calc_target_stake(st, est_price=price, fee_rate=mk['fee']['rate'], fee_exp=mk['fee']['exp'])
+            shares_exact = max(min_shares, round(target_exact / price, 2))
+            price2, worst2 = avg_buy_price(asks, shares_exact, CFG['max_entry_price'])
+            if price2 is not None:
+                shares, price, worst = shares_exact, price2, worst2
+
             stake = shares * price
             fee = taker_fee(shares, price, mk['fee']['rate'], mk['fee']['exp'])
             exposure = sum(p['stake'] + p['fee'] for p in st['pending'])
             if stake + fee > st['bankroll'] - exposure:
-                log.warning('%s: не хватает свободного банка', coin); continue
+                # Если не хватает на полный шаг, пробуем поставить весь остаток банка (ва-банк последнего колена)
+                avail = (st['bankroll'] - exposure) * 0.96
+                shares_allin = round(avail / price, 2)
+                if shares_allin >= min_shares:
+                    shares = shares_allin
+                    stake = shares * price
+                    fee = taker_fee(shares, price, mk['fee']['rate'], mk['fee']['exp'])
+                    log.warning('%s: последний шанс серии — ставим остаток банка %.2f$', coin, stake)
+                else:
+                    log.warning('%s: не хватает свободного банка (нужно %.2f$, есть %.2f$)',
+                                coin, stake + fee, st['bankroll'] - exposure)
+                    continue
+
             if live:
                 st['placed'].append(key)            # фиксируем ДО отправки: после сбоя/рестарта дубль не уйдёт
                 save_state(st)
@@ -441,12 +656,14 @@ def process_window(st, window_start, live):
                     fee = taker_fee(shares, price, mk['fee']['rate'], mk['fee']['exp'])
             if key not in st['placed']:
                 st['placed'].append(key)
-            st['placed'] = st['placed'][-400:]
+            st['placed'] = st['placed'][-2000:]
+            cur_step = st.get('martingale_step', 0)
+            odds = round(1.0 / price, 2) if price > 0 else 0.0
             st['pending'].append(dict(coin=coin, side=side, start=window_start, price=price, shares=shares,
-                                      stake=stake, fee=fee, live=bool(live), dist=dist))
+                                      stake=stake, fee=fee, step=cur_step, live=bool(live), dist=dist))
             placed += 1; st['day_trades'] += 1
-            notify(f"🎯 {coin} {side}: {shares} акций @ {price:.3f} (ставка {stake:.2f}$, {CFG['stake_pct']}% банка) "
-                   f"{'LIVE' if live else 'paper'}")
+            notify(f"🎯 {coin} {side} [Шаг {cur_step + 1}]: {shares:.2f} акций @ {price:.3f} (кэф {odds:.2f}, "
+                   f"ставка {stake:.2f}$, комиссия {fee:.2f}$) {'LIVE' if live else 'paper'}")
         except Exception as e:
             log.warning('%s: ошибка ставки: %s', coin, e)
     try:
@@ -461,7 +678,7 @@ MAKER_FIELDS = ['time', 'coin', 'side', 'window', 'price', 'shares', 'stake', 'r
 
 def log_maker(row):
     new = not os.path.exists(path('bot_maker_trades.csv'))
-    with open(path('bot_maker_trades.csv'), 'a', newline='') as f:
+    with open(path('bot_maker_trades.csv'), 'a', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=MAKER_FIELDS)
         if new:
             w.writeheader()
@@ -490,11 +707,11 @@ def place_maker_orders(st, cands, window_start):
                 log.info('мейкер %s %s: нет подходящей цены покупки', coin, side); continue
             price = bids[0][0]
             min_shares = float(mk['raw'].get('orderMinSize') or CFG['min_shares'])
-            shares = round(stake_usd(m['bank']) / price, 2)
+            shares = round(CFG['base_stake_usd'] / price, 2)
             if shares < min_shares:
-                log.warning('мейкер %s: ставка меньше минимального ордера — пропуск', coin); continue
+                shares = min_shares
             st['placed'].append(key)
-            st['placed'] = st['placed'][-400:]
+            st['placed'] = st['placed'][-2000:]
             FEED.subscribe([token])
             seq = FEED.cur_seq()
             lvl = level_size(bids, price)
@@ -597,7 +814,7 @@ def settle_maker(st, now):
         m['bank'] += pnl; m['pnl'] += pnl; m['peak'] = max(m['peak'], m['bank'])
         m['wins' if win else 'losses'] += 1
         m['stake_sum'] += p['stake']; m['price_sum'] += p['price']
-        log_maker(dict(time=time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now)), coin=p['coin'], side=p['side'],
+        log_maker(dict(time=msk_str(now, '%Y-%m-%d %H:%M:%S МСК'), coin=p['coin'], side=p['side'],
                        window=p['start'], price=round(p['price'], 4), shares=round(p['shares'], 2),
                        stake=round(p['stake'], 2), result=res, pnl=round(pnl, 4), dist=round(p['dist'], 2)))
     st['maker_pending'] = keep
@@ -616,19 +833,20 @@ def settle_maker(st, now):
 
 
 # ============================ ВЕБ-ПАНЕЛЬ ============================
-def read_trades(n=25):
-    if not os.path.exists(path('bot_trades.csv')):
-        return []
-    with open(path('bot_trades.csv')) as f:
-        return list(csv.DictReader(f))[-n:][::-1]
-
-
 def read_csv(fname):
     p = path(fname)
     if not os.path.exists(p):
         return []
-    with open(p) as f:
+    with open(p, 'r', encoding='utf-8') as f:
         return list(csv.DictReader(f))
+
+
+def get_all_trades(st):
+    """Возвращает ВСЮ историю игр (от новых к старым) без обрезки по количеству."""
+    rows = read_csv('bot_trades.csv')
+    if len(st.get('history') or []) > len(rows):
+        rows = st['history']
+    return list(rows)[::-1]
 
 
 def _f(x, default=0.0):
@@ -738,16 +956,30 @@ def render(st, trades):
     wr = f"{st['wins'] / tot * 100:.1f}%" if tot else '—'
     roi = (st['bankroll'] / st['start_bankroll'] - 1) * 100 if st['start_bankroll'] else 0
     status = f"⛔ ОСТАНОВЛЕН: {e(st['halted'])}" if st['halted'] else ('⏸ PAUSE' if CFG['pause'] else '🟢 работает')
-    rows = ''.join(
-        f"<tr><td>{e(t['time'][5:16])}</td><td>{e(t['coin'])}</td><td>{e(t['side'])}</td><td>{e(t['price'])}</td>"
-        f"<td>{e(t['stake'])}</td><td class='{'g' if float(t['pnl']) > 0 else 'r'}'>{e(t['pnl'])}</td></tr>" for t in trades)
+    next_est = calc_target_stake(st, est_price=0.50, fee_rate=CFG['fee_rate'])
+    total_hist = len(trades)
+    rows_list = []
+    for idx, t in enumerate(trades):
+        num = total_hist - idx
+        t_disp = to_msk_display(t.get('time', ''))
+        p_val = _f(t.get('price'))
+        odds_val = t.get('odds') or (f"{1.0 / p_val:.2f}" if p_val > 0 else '—')
+        pnl_val = _f(t.get('pnl'))
+        res_str = str(t.get('result', '')).upper()
+        rows_list.append(
+            f"<tr><td>{num}</td><td>{e(t_disp)}</td><td>{e(str(t.get('coin', '')))}</td>"
+            f"<td>{e(str(t.get('side', '')))}→{e(res_str)}</td><td>{e(str(t.get('price', '')))} ({e(str(odds_val))})</td>"
+            f"<td>{e(str(t.get('step', '1')))}</td><td>{e(str(t.get('stake', '')))}</td>"
+            f"<td class='{'g' if pnl_val > 0 else 'r'}'>{pnl_val:+.2f}</td></tr>"
+        )
+    rows = ''.join(rows_list) if rows_list else '<tr><td colspan=8 class=dim>История игр пока пуста</td></tr>'
     try:
         import mm_sim
         mm_html = mm_sim.render_card() if mm_sim.CFG['enabled'] else ''
     except Exception:
         mm_html = ''
     try:
-        all_rows = read_csv('bot_trades.csv')
+        all_rows = list(trades)[::-1]
         compare_html = render_compare(st, all_rows)
         breakdown_html = render_breakdown(all_rows)
     except Exception as ex:
@@ -757,19 +989,28 @@ def render(st, trades):
     stor = ('том смонтирован ✓' if mounted else ('папка есть, но это НЕ том — данные пропадут при обновлении' if d not in ('.', '')
             else 'DATA_DIR не задан — данные пропадут при обновлении'))
     stor_html = f"Хранилище: {e(d)} · {stor} · состояние при старте: {'загружено' if STORAGE['loaded'] else 'создано заново'}"
-    pend = ''.join(f"<li>{e(p['coin'])} {e(p['side'])} {p['stake']:.2f}$</li>" for p in st['pending']) or '<li>нет</li>'
+    pend = ''.join(
+        f"<li>{e(p['coin'])} {e(p['side'])} [Шаг {p.get('step', 0) + 1}] {p['stake']:.2f}$ @ {p['price']:.3f} "
+        f"(окно {msk_str(p['start'], '%H:%M')}–{msk_str(p['start'] + CFG['window_sec'], '%H:%M МСК')})</li>"
+        for p in st['pending']
+    ) or '<li>нет</li>'
+    now_msk = msk_str(time.time(), '%d.%m.%Y %H:%M:%S МСК')
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <meta http-equiv=refresh content=30><title>Polymarket bot</title><style>
 body{{font:15px system-ui;background:#111;color:#eee;margin:12px}}h2{{margin:.3em 0}}.card{{background:#1c1c1e;border-radius:10px;padding:10px;margin:8px 0}}
-table{{width:100%;border-collapse:collapse}}td,th{{padding:4px;text-align:left;border-bottom:1px solid #333;font-size:13px}}.g{{color:#4ade80}}.r{{color:#f87171}}.dim{{color:#999;font-size:12px}}</style></head><body>
-<h2>Polymarket SMA-бот — {'LIVE' if CFG['live'] else 'PAPER'}</h2><div class=card>{status}</div>
+.hist-box{{max-height:520px;overflow-y:auto;margin-top:6px}}
+table{{width:100%;border-collapse:collapse}}td,th{{padding:4px;text-align:left;border-bottom:1px solid #333;font-size:13px}}
+thead th{{position:sticky;top:0;background:#1c1c1e;z-index:1}}.g{{color:#4ade80}}.r{{color:#f87171}}.dim{{color:#999;font-size:12px}}</style></head><body>
+<h2>Polymarket SMA-бот — {'LIVE' if CFG['live'] else 'PAPER'}</h2><div class=card>{status} · время: <b>{now_msk}</b></div>
 <div class=card>Банк: <b>{st['bankroll']:.2f}$</b> (старт {st['start_bankroll']:.2f}$, {roi:+.1f}%)<br>
-За день: {st['day_pnl']:+.2f}$ · Всего: {st['total_pnl']:+.2f}$ · Пик: {st['peak']:.2f}$<br>
-Сделок: {tot} · винрейт {wr} · проигрышей подряд: {st['consec_losses']}</div>
-<div class=card>Настройки: ставка {CFG['stake_pct']}% банка (≤{CFG['max_stake_usd']}$) · режим {e(CFG['mode'])}, K={CFG['k']}<br>
-монеты {e(','.join(CFG['coins']))} · лимит дня {CFG['max_daily_loss_pct']}% · просадка {CFG['max_drawdown_pct']}%</div>
+За день (МСК): {st['day_pnl']:+.2f}$ · Всего: {st['total_pnl']:+.2f}$ · Пик: {st['peak']:.2f}$<br>
+Сделок: {tot} · винрейт {wr} · проигрышей подряд: {st['consec_losses']}<br>
+Мартингейл: <b>Шаг {st.get('martingale_step', 0) + 1}/{CFG['martingale_max_steps']}</b> · убыток серии: <b>{st.get('series_loss', 0.0):.2f}$</b> · след. ставка (при p=0.50): ~{next_est:.2f}$</div>
+<div class=card>Настройки: Мартингейл {'ВКЛ' if CFG['martingale_enabled'] else 'ВЫКЛ'} (база {CFG['base_stake_usd']}$ × {CFG['martingale_mult']}, учёт кэфов/профита: {'ДА' if CFG['martingale_cover_losses'] else 'НЕТ'})<br>
+режим {e(CFG['mode'])}, K={CFG['k']} · монеты {e(','.join(CFG['coins']))} · макс. цена {CFG['max_entry_price']}</div>
 <div class=card>Открытые ставки:<ul>{pend}</ul></div>
-<div class=card><table><tr><th>UTC</th><th>монета</th><th>сторона</th><th>цена</th><th>$</th><th>pnl</th></tr>{rows}</table></div>
+<div class=card><b>Вся история игр ({total_hist} шт., время МСК)</b>
+<div class=hist-box><table><thead><tr><th>#</th><th>МСК</th><th>монета</th><th>ставка→итог</th><th>цена (кэф)</th><th>шаг</th><th>$</th><th>pnl</th></tr></thead><tbody>{rows}</tbody></table></div></div>
 {compare_html}
 {breakdown_html}
 {mm_html}
@@ -788,12 +1029,15 @@ class Handler(BaseHTTPRequestHandler):
         if CFG['dash_token'] and tok != CFG['dash_token']:
             self.send_response(401); self.end_headers(); self.wfile.write(b'unauthorized'); return
         if u.path in ('/trades.csv', '/maker.csv'):
+            if u.path == '/trades.csv':
+                with LOCK:
+                    _sync_history(STATE)
             p = path('bot_trades.csv' if u.path == '/trades.csv' else 'bot_maker_trades.csv')
             data = open(p, 'rb').read() if os.path.exists(p) else b''
             self.send_response(200); self.send_header('Content-Type', 'text/csv; charset=utf-8'); self.end_headers()
             self.wfile.write(data); return
         with LOCK:
-            body = render(STATE, read_trades()).encode()
+            body = render(STATE, get_all_trades(STATE)).encode('utf-8')
         self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()
         self.wfile.write(body)
 
@@ -811,7 +1055,9 @@ def start_dashboard():
 # ============================ ОСНОВНОЙ ЦИКЛ ============================
 def main():
     global STATE
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(MSKFormatter('%(asctime)s %(levelname)s %(message)s'))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     live = None
     if CFG['live']:
         if os.environ.get('CONFIRM_LIVE') != 'YES' or not os.environ.get('POLY_PRIVATE_KEY'):
@@ -831,7 +1077,8 @@ def main():
         mm_sim.start(notify=notify, data_dir=CFG['data_dir'])     # симулятор маркет-мейкинга (бумага), MM_ENABLED=false отключает
     except Exception as e:
         log.warning('MM-симулятор не запущен: %s', e)
-    notify(f"🚀 Бот запущен ({'LIVE' if live else 'paper'}). Банк {STATE['bankroll']:.2f}$, ставка {CFG['stake_pct']}%")
+    notify(f"🚀 Бот запущен ({'LIVE' if live else 'paper'}). Банк {STATE['bankroll']:.2f}$, "
+           f"Мартингейл от {CFG['base_stake_usd']}$ (x{CFG['martingale_mult']})")
     last = None
     while True:
         try:
