@@ -483,15 +483,29 @@ def _redeem_one(cid):
 
 
 def redeem_all():
-    """Находит выигравшие позиции и забирает их. Все ошибки пишет в лог и в Telegram."""
+    """Находит выигравшие позиции (Data API v2) и забирает их. Все ошибки пишет в лог и в Telegram."""
     user = os.environ.get('POLY_FUNDER')
     if not user:
         return
-    r = requests.get(f'{DATA_API}/positions', params=dict(user=user, redeemable='true', sizeThreshold='0.01'), timeout=20)
-    r.raise_for_status()
-    conds = sorted({p['conditionId'] for p in r.json() if float(p.get('size', 0)) > 0 and float(p.get('curPrice', 0)) > 0.5})
+    conds, cursor = set(), None
+    for _ in range(10):
+        params = dict(user=user, status='REDEEMABLE', limit=100)
+        if cursor:
+            params['cursor'] = cursor
+        r = requests.get(f'{DATA_API}/v2/positions', params=params, timeout=20,
+                         headers={'User-Agent': 'Mozilla/5.0 (compatible; polybot)'})
+        r.raise_for_status()
+        j = r.json()
+        for p in (j.get('data') or []):
+            cid = p.get('condition_id') or p.get('conditionId')
+            size = float(p.get('current_size', p.get('size', 0)) or 0)
+            if cid and size > 0:
+                conds.add(cid)
+        cursor = (j.get('pagination') or {}).get('next_cursor')
+        if not cursor:
+            break
     log.info('Redeem: выигравших позиций к забору: %d', len(conds))
-    for cid in conds:
+    for cid in sorted(conds):
         ok, err = _redeem_one(cid)
         if ok:
             notify(f'💰 Выигрыш забран ({cid[:10]}…)')

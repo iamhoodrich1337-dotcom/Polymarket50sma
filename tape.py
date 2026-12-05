@@ -153,6 +153,8 @@ class Feed:
     def _pinger(self, ws):
         while self.ws is ws and self.connected:
             time.sleep(10)
+            if not self.initial_sent:      # без подписки сервер считает PING мусором (код 1008)
+                continue
             try:
                 ws.send('PING')
             except Exception:
