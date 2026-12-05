@@ -457,11 +457,15 @@ def _make_relay_clients():
     def with_builder():
         from py_builder_signing_sdk.config import BuilderConfig
         from py_builder_signing_sdk.sdk_types import BuilderApiKeyCreds
+        import base64
+        # библиотека требует непустые builder-данные; если настоящих secret/passphrase нет — подставляем заглушки,
+        # а авторизацию по RELAYER_API_KEY делают заголовки из _hook_relayer_headers
+        dummy = base64.urlsafe_b64encode(b'0' * 32).decode()
         creds = BuilderApiKeyCreds(key=os.environ['RELAYER_API_KEY'],
-                                   secret=os.environ.get('RELAYER_API_SECRET', ''),
-                                   passphrase=os.environ.get('RELAYER_API_PASSPHRASE', ''))
+                                   secret=os.environ.get('RELAYER_API_SECRET') or dummy,
+                                   passphrase=os.environ.get('RELAYER_API_PASSPHRASE') or 'x')
         return RelayClient(url, 137, pk, BuilderConfig(local_builder_creds=creds))
-    out.append(with_builder)
+    out.insert(0, with_builder)
     return out
 
 
