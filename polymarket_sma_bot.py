@@ -33,11 +33,14 @@ CFG = dict(
     martingale_enabled=env('MARTINGALE_ENABLED', True, bool),  # включить систему Мартингейла
     base_stake_usd=env('BASE_STAKE_USD', 2.5, float),   # начальная ставка в $ (по умолчанию 2.5$)
     martingale_mult=env('MARTINGALE_MULT', 2.0, float), # множитель ставки после проигрыша (x2)
-    martingale_cover_losses=env('MARTINGALE_COVER_LOSSES', True, bool),  # учитывать накопленный убыток серии и кэфы (цену входа + комиссию)
+    base_stake_div=env('BASE_STAKE_DIV', 64.0, float),   # базовая ставка серии = банк / 64 (пересчитывается в начале каждой серии)
+    redeem_enabled=env('REDEEM_ENABLED', True, bool),   # авто-забор выигрышей (только LIVE)
+    redeem_interval_sec=env('REDEEM_INTERVAL_SEC', 300, int),
+    martingale_cover_losses=env('MARTINGALE_COVER_LOSSES', False, bool),  # учитывать накопленный убыток серии и кэфы (цену входа + комиссию)
     martingale_on_max=env('MARTINGALE_ON_MAX', 'reset'),      # reset = фиксируем убыток серии и начинаем заново; halt = остановка до RESET_HALT
     martingale_max_steps=env('MARTINGALE_MAX_STEPS', 6, int),  # макс. шагов в серии (2.5 -> 5 -> 10 -> 20 -> 40 -> 80 = 157.5$ <= 160$)
     stake_pct=env('STAKE_PCT', 3.0, float),             # резервный % от банка (если MARTINGALE_ENABLED=false)
-    max_stake_usd=env('MAX_STAKE_USD', 160.0, float),   # потолок ставки в $ (0 = без потолка)
+    max_stake_usd=env('MAX_STAKE_USD', 0.0, float),   # потолок ставки в $ (0 = без потолка)
     max_daily_loss_pct=env('MAX_DAILY_LOSS_PCT', 100.0, float),  # дневной лимит убытка, % (100% чтобы не резал серию Мартингейла)
     max_drawdown_pct=env('MAX_DRAWDOWN_PCT', 100.0, float),      # просадка от пика, % (100% чтобы серия могла отыграться до конца банка)
     max_consecutive_losses=env('MAX_CONSEC_LOSSES', 6, int),     # стоп при достижении макс. серии проигрышей
@@ -51,6 +54,7 @@ CFG = dict(
     fee_rate=env('FEE_RATE', 0.07, float),              # ~3.5% при цене 0.50 (актуально для 15m крипторынков); fee = shares*rate*p*(1-p)
     maker_enabled=env('MAKER_ENABLED', True, bool),     # параллельная симуляция лимитных входов (мейкер, без комиссии)
     maker_wait_sec=env('MAKER_WAIT_SEC', 120, int),     # сколько ждём исполнения лимитной заявки
+    min_usd=env('MIN_ORDER_USD', 1.0, float),           # минимум рыночного ордера в $ (на Polymarket = 1$)
     min_shares=env('MIN_SHARES', 5.0, float),           # минимальный ордер в акциях (если рынок не сообщает свой)
     sma_period=50, atr_period=14, candle_tf='15m', window_sec=900,
     start_delay_sec=env('START_DELAY_SEC', 6, int),
@@ -148,7 +152,9 @@ def calc_target_stake(st, est_price=0.50, fee_rate=0.0, fee_exp=1.0):
 
     step = st.get('martingale_step', 0)
     series_loss = st.get('series_loss', 0.0)
-    base = CFG['base_stake_usd']
+    if step == 0 or not st.get('series_base'):
+        st['series_base'] = bankroll / CFG['base_stake_div']   # 1/64 банка на старте серии
+    base = st['series_base']
     mult = CFG['martingale_mult']
 
     # Классический шаг Мартингейла: 2.5 -> 5.0 -> 10.0 -> 20.0 -> 40.0 -> 80.0
@@ -382,7 +388,7 @@ def risk_ok(st):
             st['series_busts'] = st.get('series_busts', 0) + 1
             st['series_bust_loss'] = st.get('series_bust_loss', 0.0) + st.get('series_loss', 0.0)
             notify(f"⚠️ Серия из {CFG['martingale_max_steps']} проигрышей: убыток {st.get('series_loss', 0):.2f}$ зафиксирован. "
-                   f"Начинаем новую серию с {CFG['base_stake_usd']}$. Банк {st['bankroll']:.2f}$")
+                   f"Начинаем новую серию с 1/{CFG['base_stake_div']:g} банка. Банк {st['bankroll']:.2f}$")
             st['martingale_step'] = 0; st['series_loss'] = 0.0; st['consec_losses'] = 0
         else:
             st['halted'] = f'martingale: достигнут лимит {CFG["martingale_max_steps"]} колен (убыток серии {st.get("series_loss", 0):.2f}$)'
@@ -396,6 +402,112 @@ def risk_ok(st):
         notify('⛔ ' + st['halted'])
         return False, st['halted']
     return True, ''
+
+
+
+# ============================ АВТО-ЗАБОР ВЫИГРЫШЕЙ (LIVE) ============================
+DATA_API = 'https://data-api.polymarket.com'
+CTF_ADDR = env('CTF_ADDRESS', '0x4D97DCd97eC945f40cF65F87097ACe5EA0476045')
+COLLATERAL = env('COLLATERAL_ADDRESS', '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174')
+_relay = None
+
+
+def _redeem_calldata(condition_id):
+    from eth_abi import encode
+    from eth_utils import keccak
+    sel = keccak(text='redeemPositions(address,bytes32,bytes32,uint256[])')[:4]
+    args = encode(['address', 'bytes32', 'bytes32', 'uint256[]'],
+                  [COLLATERAL, b'\x00' * 32, bytes.fromhex(condition_id[2:].zfill(64)), [1, 2]])
+    return '0x' + (sel + args).hex()
+
+
+_HOOKED = False
+
+
+def _hook_relayer_headers():
+    """Добавляет заголовки RELAYER_API_KEY / RELAYER_API_KEY_ADDRESS ко всем запросам к релейеру."""
+    global _HOOKED
+    if _HOOKED:
+        return
+    orig = requests.Session.request
+    hdr = {'RELAYER_API_KEY': os.environ.get('RELAYER_API_KEY', ''),
+           'RELAYER_API_KEY_ADDRESS': os.environ.get('RELAYER_API_KEY_ADDRESS', '')}
+
+    def patched(self, method, url, **kw):
+        if 'relayer' in str(url) and 'polymarket' in str(url):
+            h = dict(kw.get('headers') or {}); h.update(hdr); kw['headers'] = h
+        return orig(self, method, url, **kw)
+    requests.Session.request = patched
+    _HOOKED = True
+
+
+def _make_relay_clients():
+    """Варианты клиента релейера: 1) по заголовкам API-ключа, 2) через BuilderConfig. Пробуем по очереди."""
+    from py_builder_relayer_client.client import RelayClient
+    url, pk = 'https://relayer-v2.polymarket.com', os.environ['POLY_PRIVATE_KEY']
+    _hook_relayer_headers()
+    out = []
+    try:
+        from py_builder_relayer_client.models import RelayerTxType
+        t = RelayerTxType.PROXY if os.environ.get('POLY_SIG_TYPE', '1') == '1' else RelayerTxType.SAFE
+        out.append(lambda: RelayClient(url, 137, pk, None, t))
+    except Exception:
+        pass
+    out.append(lambda: RelayClient(url, 137, pk))
+    def with_builder():
+        from py_builder_signing_sdk.config import BuilderConfig
+        from py_builder_signing_sdk.sdk_types import BuilderApiKeyCreds
+        creds = BuilderApiKeyCreds(key=os.environ['RELAYER_API_KEY'],
+                                   secret=os.environ.get('RELAYER_API_SECRET', ''),
+                                   passphrase=os.environ.get('RELAYER_API_PASSPHRASE', ''))
+        return RelayClient(url, 137, pk, BuilderConfig(local_builder_creds=creds))
+    out.append(with_builder)
+    return out
+
+
+def _redeem_one(cid):
+    from py_builder_relayer_client.models import SafeTransaction, OperationType
+    tx = SafeTransaction(to=CTF_ADDR, operation=OperationType.Call, data=_redeem_calldata(cid), value='0')
+    errs = []
+    for mk in _make_relay_clients():
+        try:
+            resp = mk().execute([tx], 'redeem')
+            try:
+                resp.wait()
+            except Exception:
+                pass
+            return True, ''
+        except Exception as e:
+            errs.append(repr(e)[:300])
+    return False, ' | '.join(errs)
+
+
+def redeem_all():
+    """Находит выигравшие позиции и забирает их. Все ошибки пишет в лог и в Telegram."""
+    user = os.environ.get('POLY_FUNDER')
+    if not user:
+        return
+    r = requests.get(f'{DATA_API}/positions', params=dict(user=user, redeemable='true', sizeThreshold='0.01'), timeout=20)
+    r.raise_for_status()
+    conds = sorted({p['conditionId'] for p in r.json() if float(p.get('size', 0)) > 0 and float(p.get('curPrice', 0)) > 0.5})
+    log.info('Redeem: выигравших позиций к забору: %d', len(conds))
+    for cid in conds:
+        ok, err = _redeem_one(cid)
+        if ok:
+            notify(f'💰 Выигрыш забран ({cid[:10]}…)')
+        else:
+            log.warning('REDEEM ОШИБКА %s: %s', cid[:10], err)
+            notify(f'⚠️ Авто-забор не сработал: {err[:500]}\nЗабери вручную: кнопка Claim на polymarket.com')
+            break
+
+
+def redeem_loop():
+    while True:
+        try:
+            redeem_all()
+        except Exception as e:
+            log.warning('redeem loop: %s', e)
+        time.sleep(CFG['redeem_interval_sec'])
 
 
 # ============================ ИСПОЛНЕНИЕ ============================
@@ -412,8 +524,16 @@ class Live:
         creds = ClobClient(host=CLOB, chain_id=137, key=pk, **kw).create_or_derive_api_key()
         self.client = ClobClient(host=CLOB, chain_id=137, key=pk, creds=creds, **kw)
 
-    def buy(self, token_id, price, shares):
+    def buy(self, token_id, price, shares, usd=None):
         from py_clob_client_v2 import OrderArgs, OrderType, PartialCreateOrderOptions, Side
+        if usd:
+            try:    # рыночный FOK-ордер на сумму в $ (минимум 1$)
+                from py_clob_client_v2 import MarketOrderArgs
+                order = self.client.create_market_order(MarketOrderArgs(
+                    token_id=token_id, amount=max(round(usd, 2), CFG['min_usd']), side=Side.BUY, price=round(price, 2)))
+                return self.client.post_order(order, OrderType.FOK)
+            except ImportError as e:
+                log.warning('market order недоступен (%s) — шлю лимитный FOK', e)
         return self.client.create_and_post_order(
             order_args=OrderArgs(token_id=token_id, price=round(price, 2), size=round(shares, 2), side=Side.BUY),
             options=PartialCreateOrderOptions(tick_size='0.01'), order_type=OrderType.FOK)
@@ -522,7 +642,7 @@ def process_window(st, window_start, live):
             asks = get_book(token)
             if not asks:
                 log.info('%s: пустой стакан', coin); continue
-            min_shares = float(mk['raw'].get('orderMinSize') or CFG['min_shares'])
+            min_shares = round(CFG['min_usd'] / max(asks[0][0], 0.05) + 0.02, 2)   # рыночный ордер: минимум 1$, а не 5 акций
 
             # Предварительная оценка цены по лучшему уровню стакана для расчёта ставки Мартингейла с учётом кэфа и комиссии
             est_price = asks[0][0]
@@ -577,7 +697,7 @@ def process_window(st, window_start, live):
                 st['placed'].append(key)            # фиксируем ДО отправки: после сбоя/рестарта дубль не уйдёт
                 save_state(st)
                 try:
-                    resp = live.buy(token, worst, shares)          # FOK по худшему нужному уровню стакана
+                    resp = live.buy(token, worst, shares, usd=stake)          # FOK по худшему нужному уровню стакана
                 except Exception as e:
                     notify(f'⚠️ {coin} {side}: ошибка отправки ордера ({e}). Проверь позиции на сайте Polymarket!')
                     continue
@@ -979,6 +1099,8 @@ def main():
             sys.exit('Для LIVE задай BANKROLL = реальная сумма на кошельке (в $)')
         live = Live()
         log.warning('БОЕВОЙ РЕЖИМ')
+        if CFG['redeem_enabled'] and os.environ.get('RELAYER_API_KEY'):
+            threading.Thread(target=redeem_loop, daemon=True).start()
     else:
         log.info('Режим БУМАГИ (деньги не тратятся)')
     STATE = load_state()
@@ -992,7 +1114,7 @@ def main():
     except Exception as e:
         log.warning('MM-симулятор не запущен: %s', e)
     notify(f"🚀 Бот запущен ({'LIVE' if live else 'paper'}). Банк {STATE['bankroll']:.2f}$, "
-           f"Мартингейл от {CFG['base_stake_usd']}$ (x{CFG['martingale_mult']})")
+           f"Мартингейл от 1/{CFG['base_stake_div']:g} банка (x{CFG['martingale_mult']})")
     last = None
     while True:
         try:

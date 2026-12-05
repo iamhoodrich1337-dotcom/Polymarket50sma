@@ -4,3 +4,6 @@ pandas
 numpy
 py-clob-client-v2
 websocket-client
+py-builder-relayer-client
+eth-abi
+eth-utils
